@@ -32,6 +32,7 @@ rf-nearby.workspace = true
 rf-player.workspace = true
 rustdecoder.workspace = true
 gpui-kit.workspace = true
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 anyhow.workspace = true
 log.workspace = true
 env_logger = "0.11"

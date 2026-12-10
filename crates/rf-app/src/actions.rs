@@ -46,6 +46,7 @@ gpui_kit::actions!(
         FocusSearch,
         ToggleHidden,
         OpenTerminal,
+        ToggleIntegratedTerminal,
         /// The selected files in the chosen text editor (Settings › Developer tools; Notepad when none), F4 as in Total Commander.
         EditFiles,
         Properties,
@@ -198,7 +199,11 @@ fn bind_user(cx: &mut App) {
 /// matched before the text box is asked, and the box has no binding of its own for a letter, so the shortcut took every F typed.
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the component library's context for every text box; a rule with `!` is false when it is anywhere on the focus path)
-    let outside_text = if types_text(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
+    let outside_text = if types_text(keys) {
+        KeyBindingContextPredicate::parse("!Input && !TerminalPanel").ok().map(std::rc::Rc::new)
+    } else {
+        None
+    };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
 
@@ -360,6 +365,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", ToggleFilter, None),
         KeyBinding::new("ctrl-h", ToggleHidden, None),
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
+        KeyBinding::new("ctrl-j", ToggleIntegratedTerminal, None),
     ]);
     bind_layout_shifted(cx);
 }
@@ -409,6 +415,15 @@ fn bind_layout_shifted(cx: &mut App) {
     let said = LAYOUT_FORMS.with(|f| f.replace(forms.clone()));
     if said != forms {
         log::info!(target: "rustyfiles::start", "shortcuts: Ctrl+Shift+1..6 and the terminal's keys arrive as [{forms}] on this keyboard layout");
+    }
+    // Bind Ctrl+J on non-Latin keyboard layouts too (e.g. Russian/Ukrainian maps VK_J to "о").
+    if let Some(ch) = rf_win::keys::unshifted_char(0x4A) {
+        if ch != "j" && ch.chars().all(|c| c.is_alphabetic()) {
+            let keys = format!("ctrl-{ch}");
+            if let Ok(b) = KeyBinding::load(&keys, Box::new(ToggleIntegratedTerminal), None, false, None, cx) {
+                bindings.push(b);
+            }
+        }
     }
     bind_defaults(cx, bindings);
 }

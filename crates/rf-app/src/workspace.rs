@@ -30,6 +30,8 @@ mod address_cmd;
 // the bookmarks bar under the address bar (setting `bookmarks_bar`, issue 694)
 #[path = "bookmarks_bar.rs"]
 mod bookmarks_bar;
+#[path = "terminal_panel.rs"]
+pub(crate) mod terminal_panel;
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
@@ -268,6 +270,10 @@ pub struct Workspace {
     /// `addons::CHANGES` when `hd_installed` was looked at.
     hd_seen: u64,
     last_session: Vec<String>,
+    terminal: Option<Entity<terminal_panel::TerminalPanel>>,
+    terminal_visible: bool,
+    terminal_h: f32,
+    _terminal_sub: Option<Subscription>,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
@@ -1254,7 +1260,11 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(ws) = ws.upgrade() {
-                ws.update(cx, |w, cx| w.save_session(window, cx));
+                ws.update(cx, |w, cx| {
+                    w.save_session(window, cx);
+                    w.terminal = None;
+                    w._terminal_sub = None;
+                });
             }
             Self::release_preview_host(window);
             true
@@ -1354,6 +1364,10 @@ impl Workspace {
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
             last_session: Vec::new(),
+            terminal: None,
+            terminal_visible: false,
+            terminal_h: terminal_panel::DEFAULT_HEIGHT,
+            _terminal_sub: None,
             _bulk_sub: None,
             _palette_sub: None,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
@@ -2807,6 +2821,55 @@ impl Workspace {
             // (without waiting for the shell thread: it may be the one that is busy, see `detach_from`)
             rf_win::preview_host::detach_from(owner);
         }
+    }
+
+    fn toggle_integrated_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        if self.terminal_visible {
+            self.terminal_visible = false;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let dir = tab_terminal_dir(self.active_tab().read(cx).location())
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        if self.terminal.is_none() {
+            let panel = cx.new(|cx| terminal_panel::TerminalPanel::new(dir, window, cx));
+            let sub = cx.subscribe_in(&panel, window, |this, _, ev: &terminal_panel::TerminalEvent, window, cx| match ev {
+                terminal_panel::TerminalEvent::Hide => {
+                    this.terminal_visible = false;
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }
+                terminal_panel::TerminalEvent::Closed => {
+                    this.terminal_visible = false;
+                    this.terminal = None;
+                    this._terminal_sub = None;
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }
+                terminal_panel::TerminalEvent::SyncDir => {
+                    if let Some(dir) = tab_terminal_dir(this.active_tab().read(cx).location()) {
+                        if let Some(panel) = &this.terminal {
+                            let fh = panel.read(cx).focus.clone();
+                            panel.update(cx, |p, cx| p.navigate_cwd(&dir, cx));
+                            window.focus(&fh, cx);
+                        }
+                    }
+                }
+            });
+            self.terminal = Some(panel);
+            self._terminal_sub = Some(sub);
+        }
+        self.terminal_visible = true;
+        if let Some(panel) = &self.terminal {
+            let fh = panel.read(cx).focus.clone();
+            window.focus(&fh, cx);
+        }
+        cx.notify();
     }
 
     fn hwnd(window: &Window) -> Option<isize> {
@@ -6684,6 +6747,8 @@ struct ResizePreview;
 /// The divider between the two panes of a split tab.
 #[derive(Clone)]
 struct ResizeSplit;
+#[derive(Clone)]
+struct ResizeTerminal;
 
 /// The least and the most of a split tab the first pane may take.
 const SPLIT_MIN: f32 = 0.15;
@@ -8207,6 +8272,9 @@ impl Render for Workspace {
                     crate::ctx_menu::open_terminal(dir);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleIntegratedTerminal, window, cx| {
+                this.toggle_integrated_terminal(window, cx);
+            }))
             .relative()
             .children(backdrop_layers)
             .child(titlebar)
@@ -8278,13 +8346,60 @@ impl Render for Workspace {
                             .children(content_commandbar)
                             .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
-                            .child(div().flex_1().min_h_0().flex().flex_col().when(self.picker.is_some(), |d| {
-                                d.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
-                                    if let Some(s) = this.picker() {
-                                        s.touched.set(true);
-                                    }
-                                }))
-                            }).child(main_row))
+                            .child({
+                                let terminal_drawer = if self.terminal_visible {
+                                    self.terminal.as_ref().map(|term| {
+                                        div()
+                                            .w_full()
+                                            .h(px(self.terminal_h))
+                                            .flex_shrink_0()
+                                            .relative()
+                                            .border_t_1()
+                                            .border_color(p.divider)
+                                            .child(term.clone())
+                                            .child(
+                                                div()
+                                                    .id("terminal-resize-h")
+                                                    .absolute()
+                                                    .left_0()
+                                                    .w_full()
+                                                    .h(px(6.))
+                                                    .top(px(-3.))
+                                                    .cursor_row_resize()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_drag(ResizeTerminal, |_, _, _, cx| cx.new(|_| ResizeGhost)),
+                                            )
+                                    })
+                                } else {
+                                    None
+                                };
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeTerminal>, _, cx| {
+                                        let area_h = f32::from(e.bounds.size.height);
+                                        let max_h = (area_h - 120.).max(terminal_panel::MIN_HEIGHT);
+                                        let h = f32::from(e.bounds.bottom() - e.event.position.y).clamp(terminal_panel::MIN_HEIGHT, max_h);
+                                        this.terminal_h = h;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .flex()
+                                            .flex_col()
+                                            .when(self.picker.is_some(), |d| {
+                                                d.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                                                    if let Some(s) = this.picker() {
+                                                        s.touched.set(true);
+                                                    }
+                                                }))
+                                            })
+                                            .child(main_row),
+                                    )
+                                    .children(terminal_drawer)
+                            })
                             // the floating card of a running operation (Settings → Aktarım ilerlemesi → Yüzen kart)
                             .children(cards)
                             .children(tip_strip)
