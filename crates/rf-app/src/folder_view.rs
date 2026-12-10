@@ -9473,8 +9473,12 @@ impl Render for FolderView {
             .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &BackspaceBack, window, cx| {
-                if this.focus.is_focused(window) {
-                    this.back(cx);
+                if this.focus.is_focused(window) && this.renaming.is_none() {
+                    if cx.global::<crate::settings::Settings>().backspace_goes_up && *this.location() != Location::Settings {
+                        this.up(cx);
+                    } else {
+                        this.back(cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_cursor(this.row_step(), false, cx)))
@@ -9592,11 +9596,19 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Move, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
+                if this.renaming.is_some() {
+                    cx.propagate();
+                    return;
+                }
                 if !this.bin_delete(w, cx) {
                     this.delete_selected(false, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &DeletePermanently, w, cx| {
+                if this.renaming.is_some() {
+                    cx.propagate();
+                    return;
+                }
                 if !this.bin_delete(w, cx) {
                     this.delete_selected(true, w, cx)
                 }

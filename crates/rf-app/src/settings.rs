@@ -1194,6 +1194,7 @@ pub struct Settings {
     /// Wins over `type_to_filter`; Settings shows the typing modes as one choice.
     pub type_to_search: bool,
     pub double_click_up: bool,
+    pub backspace_goes_up: bool,
     /// In the Details and Columns views a press on the empty space of a row starts a selection box, as in Explorer (issue 239). Off:
     /// the item is dragged from anywhere on its row, as before 0.9.9 (asked for on Discord, 2026-11-24: "It feels off").
     pub row_selection_box: bool,
@@ -1788,6 +1789,7 @@ impl Default for Settings {
             filter_arrow_navigation: false,
             type_to_search: false,
             double_click_up: true,
+            backspace_goes_up: true,
             row_selection_box: true,
             select_previous_on_up: true,
             decimal_sizes: false,

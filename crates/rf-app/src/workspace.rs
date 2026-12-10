@@ -130,6 +130,21 @@ impl Tab {
     }
 }
 
+#[derive(Clone)]
+enum SidebarNavAction {
+    Section(&'static str),
+    Library { file: PathBuf, loc: Location },
+    Navigate(Location),
+}
+
+#[derive(Clone)]
+struct SidebarNavRow {
+    id: ElementId,
+    action: SidebarNavAction,
+    /// `Some((in_pins_top, child_ix))` when inside a scrollable list, `None` when in the fixed bottom strip.
+    scroll_slot: Option<(bool, usize)>,
+}
+
 pub struct Workspace {
     tabs: Vec<Tab>,
     /// Compact overlay (small, always-on-top window): the placement to restore on exit.
@@ -274,6 +289,13 @@ pub struct Workspace {
     terminal_visible: bool,
     terminal_h: f32,
     _terminal_sub: Option<Subscription>,
+    pane_bounds: [std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>; 2],
+    sidebar_nav_focus: FocusHandle,
+    sidebar_nav_active_id: Option<ElementId>,
+    sidebar_nav_draw_id: Option<ElementId>,
+    sidebar_nav_pending_init: bool,
+    sidebar_nav_rows: Vec<SidebarNavRow>,
+    pins_scroll: ScrollHandle,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
@@ -1368,6 +1390,13 @@ impl Workspace {
             terminal_visible: false,
             terminal_h: terminal_panel::DEFAULT_HEIGHT,
             _terminal_sub: None,
+            pane_bounds: [Default::default(), Default::default()],
+            sidebar_nav_focus: cx.focus_handle(),
+            sidebar_nav_active_id: None,
+            sidebar_nav_draw_id: None,
+            sidebar_nav_pending_init: false,
+            sidebar_nav_rows: Vec::new(),
+            pins_scroll: ScrollHandle::new(),
             _bulk_sub: None,
             _palette_sub: None,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
@@ -2335,7 +2364,48 @@ impl Workspace {
 
     /// Breadcrumb chevron: pick a subfolder of `dir` (or a drive when `dir` is None).
     fn crumb_menu(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let pos = window.mouse_position() + point(px(-12.), px(14.));
+        let target = self.active_tab().clone();
+        self.show_crumb_menu_at(dir, pos, target, false, window, cx);
+    }
+
+    /// Alt+F1 (left / primary pane) or Alt+F2 (right pane): opens the drive menu for that pane.
+    fn open_drive_menu(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (is_dual, target) = {
+            let tab = &self.tabs[self.active];
+            if right && tab.right.is_none() {
+                return;
+            }
+            let target = if right {
+                tab.right.clone().unwrap_or_else(|| tab.left.clone())
+            } else {
+                tab.left.clone()
+            };
+            (tab.right.is_some(), target)
+        };
+        if is_dual {
+            self.set_active_pane(right, cx);
+            self.focus_active(window, cx);
+        }
+        let show_paths = is_dual && cx.global::<crate::settings::Settings>().dual_pane_paths;
+        let pos = match self.pane_bounds[usize::from(right)].get() {
+            Some(b) => b.origin + point(px(12.), px(if show_paths { 28. } else { 12. })),
+            None => point(px(if right { self.viewport_w * 0.55 } else { 240. }), px(110.)),
+        };
+        self.show_crumb_menu_at(None, pos, target, true, window, cx);
+    }
+
+    fn show_crumb_menu_at(
+        &mut self,
+        dir: Option<PathBuf>,
+        pos: Point<Pixels>,
+        target: Entity<FolderView>,
+        highlight_current: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_drives = dir.is_none();
+        let current_path = target.read(cx).location().path().map(Path::to_path_buf);
         // List on a worker (can stall on network/optical drives); the shell thread only shows the menu.
         let listing = cx.background_spawn(async move {
             let mut entries: Vec<(String, PathBuf)> = match &dir {
@@ -2356,13 +2426,17 @@ impl Workspace {
             entries.truncate(80);
             entries
         });
-        let pos = window.mouse_position() + point(px(-12.), px(14.));
         cx.spawn_in(window, async move |this, cx| {
             use crate::fluent_menu::{Item, Menu, MenuIcon};
             let entries = listing.await;
             let _ = this.update_in(cx, |_, window, cx| {
                 let me = cx.entity().downgrade();
                 let folder = MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true));
+                let current_drive_ix = if is_drives && highlight_current {
+                    current_path.as_ref().and_then(|cur| entries.iter().position(|(_, root)| cur.starts_with(root)))
+                } else {
+                    None
+                };
                 let items: Vec<Item> = if entries.is_empty() {
                     vec![Item::action(t!("(alt klasör yok)"), MenuIcon::None, |_, _| {}).enabled(false)]
                 } else {
@@ -2370,17 +2444,23 @@ impl Workspace {
                         .into_iter()
                         .map(|(n, path)| {
                             let me = me.clone();
+                            let target = target.clone();
                             let icon = if is_drives { MenuIcon::Lucide(L::HardDrive) } else { folder.clone() };
                             Item::action(n, icon, move |w, cx| {
                                 let p = path.clone();
-                                let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(p), w, cx));
+                                let target = target.clone();
+                                let _ = me.update(cx, |ws, cx| ws.navigate_view(&target, Location::Path(p), w, cx));
                             })
                         })
                         .collect()
                 };
                 // (the surface of the file list's menu in either look, issue 294: in the Explorer look this list came on the other
                 // menus' material while the context menu beside it was Explorer's opaque one)
-                crate::fluent_menu::show_context_original_icons(Menu { quick: Vec::new(), items }, pos, window, cx);
+                let menu = crate::fluent_menu::show_context_original_icons(Menu { quick: Vec::new(), items }, pos, window, cx);
+                if highlight_current {
+                    let ix = current_drive_ix.unwrap_or(0);
+                    menu.update(cx, |m, cx| m.highlight_row(ix, cx));
+                }
             });
         })
         .detach();
@@ -2661,6 +2741,133 @@ impl Workspace {
         self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.focus_active(window, cx);
+    }
+
+    fn navigate_view(&mut self, view: &Entity<FolderView>, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if &tab.left == view {
+            self.set_active_pane(false, cx);
+        } else if tab.right.as_ref() == Some(view) {
+            self.set_active_pane(true, cx);
+        } else {
+            view.update(cx, |v, cx| v.navigate(loc, cx));
+            return;
+        }
+        self.navigate(loc, window, cx);
+    }
+
+    fn toggle_sidebar_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_nav_focus.is_focused(window) {
+            self.sidebar_nav_exit(window, cx);
+            return;
+        }
+        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
+        if self.compact.is_some() || self.viewport_w < side_w + 380. {
+            return;
+        }
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            crate::settings::update(cx, |s| s.sidebar_open = true);
+            self.sidebar_nav_pending_init = true;
+        } else if self.sidebar_nav_rows.is_empty() {
+            self.sidebar_nav_pending_init = true;
+        } else {
+            let cur = self.active_tab().read(cx).location().clone();
+            let chosen = self
+                .sidebar_nav_rows
+                .iter()
+                .find(|r| match &r.action {
+                    SidebarNavAction::Navigate(loc) | SidebarNavAction::Library { loc, .. } => *loc == cur,
+                    SidebarNavAction::Section(_) => false,
+                })
+                .or_else(|| self.sidebar_nav_rows.first())
+                .cloned();
+            if let Some(row) = chosen {
+                self.sidebar_nav_active_id = Some(row.id);
+                self.scroll_sidebar_slot(row.scroll_slot);
+            }
+        }
+        window.focus(&self.sidebar_nav_focus, cx);
+        cx.notify();
+    }
+
+    fn sidebar_nav_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_nav_active_id = None;
+        self.sidebar_nav_pending_init = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn sidebar_nav_index(&self) -> Option<usize> {
+        self.sidebar_nav_active_id.as_ref().and_then(|id| self.sidebar_nav_rows.iter().position(|r| &r.id == id))
+    }
+
+    fn scroll_sidebar_slot(&self, slot: Option<(bool, usize)>) {
+        match slot {
+            Some((true, ix)) => self.pins_scroll.scroll_to_item(ix),
+            Some((false, ix)) => self.side_tree.scroll_handle().scroll_to_item(ix),
+            None => {}
+        }
+    }
+
+    fn sidebar_nav_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.sidebar_nav_rows.is_empty() {
+            return;
+        }
+        let cur = self.sidebar_nav_index().unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, (self.sidebar_nav_rows.len() - 1) as isize) as usize;
+        let row = &self.sidebar_nav_rows[next];
+        self.sidebar_nav_active_id = Some(row.id.clone());
+        self.scroll_sidebar_slot(row.scroll_slot);
+        cx.notify();
+    }
+
+    fn sidebar_nav_jump(&mut self, last: bool, cx: &mut Context<Self>) {
+        let Some(row) = (if last { self.sidebar_nav_rows.last() } else { self.sidebar_nav_rows.first() }) else { return };
+        self.sidebar_nav_active_id = Some(row.id.clone());
+        self.scroll_sidebar_slot(row.scroll_slot);
+        cx.notify();
+    }
+
+    fn sidebar_nav_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.sidebar_nav_index() else { return };
+        match self.sidebar_nav_rows[ix].action.clone() {
+            SidebarNavAction::Section(key) => {
+                crate::settings::update(cx, |s| s.toggle_sidebar_section(key));
+            }
+            SidebarNavAction::Library { loc, .. } | SidebarNavAction::Navigate(loc) => {
+                self.sidebar_nav_active_id = None;
+                self.navigate(loc, window, cx);
+            }
+        }
+    }
+
+    fn sidebar_nav_fold(&mut self, collapse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.sidebar_nav_index() else { return };
+        match self.sidebar_nav_rows[ix].action.clone() {
+            SidebarNavAction::Section(key) => {
+                let folded = cx.global::<crate::settings::Settings>().sidebar_section_folded(key);
+                if (collapse && !folded) || (!collapse && folded) {
+                    crate::settings::update(cx, |s| s.toggle_sidebar_section(key));
+                } else if !collapse && key == "folders" && let Some(f) = self.tree_focus(cx) {
+                    self.sidebar_nav_active_id = None;
+                    window.focus(&f, cx);
+                    self.tree_keyboard_entered(cx);
+                    cx.notify();
+                }
+            }
+            SidebarNavAction::Library { file, .. } => {
+                let open = self.open_libraries.contains(&file);
+                if collapse && open {
+                    self.open_libraries.remove(&file);
+                    cx.notify();
+                } else if !collapse && !open {
+                    self.open_libraries.insert(file);
+                    cx.notify();
+                }
+            }
+            SidebarNavAction::Navigate(_) => {}
+        }
     }
 
     /// A click on a folder of the address bar: a folder above the one shown is gone up to as Up goes, keeping one's place in it
@@ -5450,6 +5657,8 @@ impl Workspace {
             None
         };
         let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        let nav_cursor = self.sidebar_nav_draw_id.as_ref() == Some(&id);
+        let row_radius = if self.sidebar_lens { crate::glass::row_radius(32.) } else { theme::RADIUS_SM };
         h_flex()
             .id(id)
             // (a place the screen reader reads by its name, the open one selected)
@@ -5466,7 +5675,7 @@ impl Workspace {
             .gap(if windows_theme { px(4.) } else { px(8.) })
             .items_center()
             .when(rail, |d| d.justify_center())
-            .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else { theme::RADIUS_SM })
+            .rounded(row_radius)
             .map(|d| if metrics { d.text_size(px(12.)) } else { d.text_sm() })
             // the sidebar's own text size (Settings > Appearance), as a share of the usual: 12 px with Explorer's measures, otherwise
             // `text_sm`'s 14 px on 20 px lines
@@ -5481,6 +5690,8 @@ impl Workspace {
             })
             .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
             .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+            .when(nav_cursor && !active, |d| d.bg(p.hover))
+            .when(nav_cursor, |d| d.child(div().absolute().inset_0().rounded(row_radius).border_1().border_color(p.accent)))
             .child(
                 div()
                     .relative()
@@ -5677,7 +5888,16 @@ impl Workspace {
             })
     }
 
-    fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_sidebar(&mut self, p: &Palette, is_peek: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let nav_focused = !is_peek && self.sidebar_nav_focus.is_focused(window);
+        if !is_peek && !nav_focused && !self.sidebar_nav_pending_init {
+            self.sidebar_nav_active_id = None;
+        }
+        self.sidebar_nav_draw_id = if nav_focused { self.sidebar_nav_active_id.clone() } else { None };
+        let mut nav_rows: Vec<SidebarNavRow> = Vec::new();
+        let mut col_ix: usize = 0;
+        let mut pins_ix: usize = 0;
+
         let changes = crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed);
         if changes != self.hd_seen {
             self.hd_seen = changes;
@@ -5782,34 +6002,68 @@ impl Workspace {
         // Home and the pinned folders. With the folder tree on they stand above the sidebar's scrolling part and stay in view while the
         // tree is scrolled (issue 177: "the Pinned section is pushed out of view when the user scrolls down the folder tree"); a long
         // list of pins scrolls on its own, in at most 45% of the sidebar.
-        let mut head = v_flex()
-            .id("sidebar-pins")
-            .w_full()
-            .when(!metrics || rail, |d| d.gap_0p5())
-            .when(explorer_look, |d| d.flex_shrink_0())
-            // a bookmark dropped on the pinned folders is pinned too (it stays on the bookmarks bar)
-            .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
-            .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
-                if !this.sidebar_ext_drag {
-                    this.sidebar_ext_drag = true;
-                    cx.notify();
+        let pins_apart = self.shows_tree(rail) && !explorer_look;
+        let mut head = if pins_apart {
+            Some(
+                v_flex()
+                    .id("sidebar-pins")
+                    .w_full()
+                    .when(!metrics || rail, |d| d.gap_0p5())
+                    .when(explorer_look, |d| d.flex_shrink_0())
+                    // a bookmark dropped on the pinned folders is pinned too (it stays on the bookmarks bar)
+                    .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
+                    .on_drag_move::<ExternalPaths>(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if !this.sidebar_ext_drag {
+                            this.sidebar_ext_drag = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+        } else {
+            col = col.on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)));
+            None
+        };
+        let mut push_head = |col: &mut Stateful<Div>, head: &mut Option<Stateful<Div>>, el: AnyElement, nav: Option<(ElementId, SidebarNavAction)>| {
+            if let Some(h) = head.take() {
+                *head = Some(h.child(el));
+                if let Some((id, action)) = nav {
+                    nav_rows.push(SidebarNavRow { id, action, scroll_slot: Some((true, pins_ix)) });
                 }
-            }));
-        head = head.child(self.sidebar_item(
-            "sb-home".into(),
-            L::House,
-            p.accent,
-            t!("Ana Sayfa").into(),
-            Location::Home,
-            cur == Location::Home,
-            false,
-            None,
-            p,
-            cx,
-            &["user-home", "folder-home"],
-        ));
+                pins_ix += 1;
+            } else {
+                *col = std::mem::replace(col, div().id("tmp")).child(el);
+                if let Some((id, action)) = nav {
+                    nav_rows.push(SidebarNavRow { id, action, scroll_slot: Some((false, col_ix)) });
+                }
+                col_ix += 1;
+            }
+        };
+        push_head(
+            &mut col,
+            &mut head,
+            self.sidebar_item(
+                "sb-home".into(),
+                L::House,
+                p.accent,
+                t!("Ana Sayfa").into(),
+                Location::Home,
+                cur == Location::Home,
+                false,
+                None,
+                p,
+                cx,
+                &["user-home", "folder-home"],
+            )
+            .into_any_element(),
+            Some(("sb-home".into(), SidebarNavAction::Navigate(Location::Home))),
+        );
         if !rail && explorer_look {
-            head = head.child(div().mx_2().mt_2().mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            push_head(
+                &mut col,
+                &mut head,
+                div().mx_2().mt_2().mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider).into_any_element(),
+                None,
+            );
         }
         // Dropping folders on the header pins them at the end of the list (the way in while nothing is pinned yet); between the pins a
         // line shows where a dropped folder goes (`pin_insert`), so the header no longer turns into a "drop here to pin" row while
@@ -5822,7 +6076,9 @@ impl Workspace {
         let pinned = if pins_folded { Vec::new() } else { pinned };
         let first_pin = pinned.first().map(|f| f.path.clone());
         let none_pinned = first_pin.is_none();
-        head = head.child(
+        push_head(
+            &mut col,
+            &mut head,
             div()
                 .id("sb-pin-header")
                 .flex_shrink_0()
@@ -5844,7 +6100,9 @@ impl Workspace {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| match this.pin_header_drop.take() {
                     Some(first) => this.pin_dropped_at(paths, &first, false, cx),
                     None => this.pin_dropped(paths, cx),
-                })),
+                }))
+                .into_any_element(),
+            (!rail).then(|| (ElementId::Name("sb-fold-pinned".into()), SidebarNavAction::Section("pinned"))),
         );
         let accent = p.accent;
         let hd_top = self.hd_installed && cx.global::<crate::settings::Settings>().hd_pinned_top;
@@ -5860,9 +6118,11 @@ impl Workspace {
             let title = labels[i].clone();
             let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
             let target_path = f.path.clone();
-            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc.clone(), active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
             // drag a pin onto another to reorder
-            head = head.child(
+            push_head(
+                &mut col,
+                &mut head,
                 div()
                     .id(("sb-pin-wrap", i))
                     .when(explorer_look, |d| d.flex_shrink_0())
@@ -5875,28 +6135,38 @@ impl Workspace {
                     // a bookmark dropped on a pin is pinned too
                     .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
                     .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
-                    .child(item),
+                    .child(item)
+                    .into_any_element(),
+                Some((("sb-pin", i).into(), SidebarNavAction::Navigate(loc))),
             );
         }
         // HyperDownload, when the user pinned it: right under the pinned folders
         if hd_top {
-            head = head.child(self.sidebar_item(
-                "sb-downloads".into(),
-                L::ArrowDownToLine,
-                crate::downloads_view::ember(),
-                "HyperDownload".into(),
-                Location::Downloads,
-                cur == Location::Downloads,
-                false,
-                None,
-                p,
-                cx,
-                &["folder-downloads", "user-downloads"],
-            ));
+            push_head(
+                &mut col,
+                &mut head,
+                self.sidebar_item(
+                    "sb-downloads".into(),
+                    L::ArrowDownToLine,
+                    crate::downloads_view::ember(),
+                    "HyperDownload".into(),
+                    Location::Downloads,
+                    cur == Location::Downloads,
+                    false,
+                    None,
+                    p,
+                    cx,
+                    &["folder-downloads", "user-downloads"],
+                )
+                .into_any_element(),
+                Some(("sb-downloads".into(), SidebarNavAction::Navigate(Location::Downloads))),
+            );
         }
         // (the narrow rail has no header to say it in: there the row stays)
         if ext_drag && rail {
-            head = head.child(
+            push_head(
+                &mut col,
+                &mut head,
                 h_flex()
                     .id("sb-pin-drop")
                     .min_h(px(32.))
@@ -5912,28 +6182,30 @@ impl Workspace {
                     .child(Icon::new(L::Pin).size(px(16.)).flex_shrink_0())
                     .when(!rail, |d| d.child(t!("Sabitlemek için buraya bırakın")))
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx)))
+                    .into_any_element(),
+                None,
             );
         }
-        let pins_apart = self.shows_tree(rail) && !explorer_look;
         if explorer_look && !pins_apart {
-            head = head.child(div().mx_2().mt_2().mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            push_head(
+                &mut col,
+                &mut head,
+                div().mx_2().mt_2().mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider).into_any_element(),
+                None,
+            );
         }
-        let pins_top = if pins_apart {
-            Some(
-                head.px_2()
-                    .pt_1()
-                    .pb_1()
-                    .flex_shrink_0()
-                    .max_h(relative(0.45))
-                    .overflow_y_scroll()
-                    .border_b_1()
-                    .border_color(if explorer_look { section_divider } else { p.divider }),
-            )
-        } else {
-            col = col.child(head);
-            None
-        };
+        let pins_top = head.map(|h| {
+            h.px_2()
+                .pt_1()
+                .pb_1()
+                .flex_shrink_0()
+                .max_h(relative(0.45))
+                .overflow_y_scroll()
+                .track_scroll(&self.pins_scroll)
+                .border_b_1()
+                .border_color(if explorer_look { section_divider } else { p.divider })
+        });
         // the folder tree stands right under the pinned folders, above the drives and the tags (the
         // tree is what one works in, the drives and tags are looked at less often)
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
@@ -5954,17 +6226,19 @@ impl Workspace {
             folders.sort_by(|(a, ..), (b, ..)| rf_win::dock::startlist::compare(a, b, turkish));
             if !folders.is_empty() {
                 col = col.child(header(t!("Kullanıcı klasörleri")));
+                col_ix += 1;
             }
             shown_elsewhere |= folders.iter().any(|(.., f)| cur == Location::Path(f.path.clone()));
             for (i, (name, known, f)) in folders.into_iter().enumerate() {
                 let loc = Location::Path(f.path);
                 let active = cur == loc;
+                let id: ElementId = ("sb-user", i).into();
                 let row = self.sidebar_item_with_shell_icon(
-                    ("sb-user", i).into(),
+                    id.clone(),
                     f.icon,
                     p.accent,
                     name,
-                    loc,
+                    loc.clone(),
                     active,
                     false,
                     None,
@@ -5974,9 +6248,20 @@ impl Workspace {
                     Some(known.this_pc_name()),
                 );
                 col = col.child(row);
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             }
         }
+        let has_tree_row = self.shows_tree(rail);
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
+        if has_tree_row {
+            nav_rows.push(SidebarNavRow {
+                id: ElementId::Name("sb-fold-folders".into()),
+                action: SidebarNavAction::Section("folders"),
+                scroll_slot: Some((false, col_ix)),
+            });
+            col_ix += 1;
+        }
         // the user's own places of the Drives section, after the drives (issue 408)
         let drive_places: Vec<PathBuf> = if shown("drives") { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };
         // network drives under Network instead (discussion 1174): their rows are made with the others and put there below
@@ -5984,12 +6269,21 @@ impl Workspace {
         let is_net = |d: &rf_win::drives::Drive| net_apart && d.kind == rf_win::drives::DriveKind::Network;
         if drives.iter().any(|d| !is_net(d)) || !drive_places.is_empty() {
             col = col.child(self.sidebar_fold(header(t!("Sürücüler")), t!("Sürücüler"), "drives", drives_folded, rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-drives".into()),
+                    action: SidebarNavAction::Section("drives"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         // (a folded section's rows are not made at all; the network drives listed under Network go with that section, not this one)
         let net_folded = folded("network");
         let drives: Vec<_> = drives.into_iter().filter(|d| if is_net(d) { !net_folded } else { !drives_folded }).collect();
         let drive_places = if drives_folded { Vec::new() } else { drive_places };
         let mut net_drive_rows: Vec<AnyElement> = Vec::new();
+        let mut net_drive_nav: Vec<(ElementId, Location)> = Vec::new();
         let space_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_space;
         let free_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_free;
         let bars = cx.global::<crate::settings::Settings>().sidebar_drive_bars;
@@ -6016,12 +6310,13 @@ impl Workspace {
                     .child(div().mt(px(2.)).text_xs().text_color(p.text_tertiary).whitespace_nowrap().child(drive_space_text(d.total, d.free, free_numbers)))
                     .into_any_element()
             });
+            let id: ElementId = ("sb-drive", i).into();
             let row = self.sidebar_item(
-                ("sb-drive", i).into(),
+                id.clone(),
                 places::drive_icon(&d),
                 p.text_secondary,
                 crate::places::drive_name(&d),
-                loc,
+                loc.clone(),
                 active,
                 false,
                 bar,
@@ -6031,8 +6326,11 @@ impl Workspace {
             );
             if is_net(&d) {
                 net_drive_rows.push(row.into_any_element());
+                net_drive_nav.push((id, loc));
             } else {
                 col = col.child(row);
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             }
         }
         for (i, path) in drive_places.into_iter().enumerate() {
@@ -6041,13 +6339,14 @@ impl Workspace {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
             // (a picture of the user's choice, issue 408)
             let icon = crate::places::drive_place_icon(&path, cx).unwrap_or(L::Folder);
+            let id: ElementId = ("sb-drive-place", i).into();
             col = col.child(self.sidebar_item(
-                ("sb-drive-place", i).into(),
+                id.clone(),
                 icon,
                 // in the accent like the other places' icons, not the folder kind's fixed yellow (issue 408, jed84 on 1.0.7)
                 p.accent,
                 name,
-                loc,
+                loc.clone(),
                 active,
                 false,
                 None,
@@ -6055,36 +6354,68 @@ impl Workspace {
                 cx,
                 crate::icon_theme::FOLDER_NAMES,
             ));
+            nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+            col_ix += 1;
         }
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too
         let devices = if shown("drives") { self.places.read(cx).devices.clone() } else { Vec::new() };
         if !devices.is_empty() {
             col = col.child(self.sidebar_fold(header(t!("Cihazlar")), t!("Cihazlar"), "devices", folded("devices"), rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-devices".into()),
+                    action: SidebarNavAction::Section("devices"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         if !devices.is_empty() && !folded("devices") {
             for (i, d) in devices.into_iter().enumerate() {
                 let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, false, None, p, cx, &["drive-removable-media"]));
+                let id: ElementId = ("sb-dev", i).into();
+                col = col.child(self.sidebar_item(id.clone(), L::Usb, p.text_secondary, d.name.clone(), loc.clone(), active, false, None, p, cx, &["drive-removable-media"]));
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             }
         }
         let cloud = visible_places(self.places.read(cx).cloud.clone(), &cx.global::<crate::settings::Settings>().hidden_places);
         if !cloud.is_empty() && shown("cloud") {
             col = col.child(self.sidebar_fold(header(t!("Bulut ve Linux")), t!("Bulut ve Linux"), "cloud", folded("cloud"), rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-cloud".into()),
+                    action: SidebarNavAction::Section("cloud"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         if !cloud.is_empty() && shown("cloud") && !folded("cloud") {
             for (i, c) in cloud.into_iter().enumerate() {
                 let loc = Location::Path(c.path.clone());
                 let active = cur == loc;
                 let names: &'static [&'static str] = if c.title.starts_with("WSL:") { &["utilities-terminal", "terminal"] } else { &["folder-cloud", "folder-remote"] };
-                col = col.child(self.sidebar_item(("sb-cloud", i).into(), c.icon, p.accent, crate::i18n::td(&c.title), loc, active, false, None, p, cx, names));
+                let id: ElementId = ("sb-cloud", i).into();
+                col = col.child(self.sidebar_item(id.clone(), c.icon, p.accent, crate::i18n::td(&c.title), loc.clone(), active, false, None, p, cx, names));
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             }
         }
         let libraries = self.places.read(cx).libraries.clone();
         // Libraries duplicate the pinned folders: off unless turned on in Settings
         if !libraries.is_empty() && cx.global::<crate::settings::Settings>().show_libraries {
             col = col.child(self.sidebar_fold(header(t!("Kütüphaneler")), t!("Kütüphaneler"), "libraries", folded("libraries"), rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-libraries".into()),
+                    action: SidebarNavAction::Section("libraries"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         if !libraries.is_empty() && cx.global::<crate::settings::Settings>().show_libraries && !folded("libraries") {
             for (i, l) in libraries.into_iter().enumerate() {
@@ -6092,6 +6423,7 @@ impl Workspace {
                 let active = cur == loc;
                 // a library opens to its folders as in Explorer's tree (Discussion 710)
                 let open = self.open_libraries.contains(&l.file);
+                let lib_file = l.file.clone();
                 let toggle = (!l.folders.is_empty()).then(|| {
                     let file = l.file.clone();
                     div()
@@ -6114,15 +6446,21 @@ impl Workspace {
                         .into_any_element()
                 });
                 // (the chevron stands on the row's right, over it: the row's own extra slot is the line under the name)
-                let row = self.sidebar_item(("sb-lib", i).into(), L::Library, p.accent, l.name, loc, active, false, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+                let id: ElementId = ("sb-lib", i).into();
+                let row = self.sidebar_item(id.clone(), L::Library, p.accent, l.name, loc.clone(), active, false, None, p, cx, crate::icon_theme::FOLDER_NAMES);
                 col = col.child(div().relative().child(row).children(toggle.map(|t| div().absolute().right(px(10.)).top_0().bottom_0().flex().items_center().child(t))));
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Library { file: lib_file, loc }, scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
                 if open {
                     for (j, folder) in l.folders.iter().enumerate() {
                         let floc = Location::Path(folder.clone());
                         let factive = cur == floc;
                         let name = rf_core::history::display_name(folder);
-                        let row = self.sidebar_item(("sb-lib-f", i * 1000 + j).into(), L::Folder, p.text_secondary, name, floc, factive, false, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+                        let fid: ElementId = ("sb-lib-f", i * 1000 + j).into();
+                        let row = self.sidebar_item(fid.clone(), L::Folder, p.text_secondary, name, floc.clone(), factive, false, None, p, cx, crate::icon_theme::FOLDER_NAMES);
                         col = col.child(div().pl(px(16.)).child(row));
+                        nav_rows.push(SidebarNavRow { id: fid, action: SidebarNavAction::Navigate(floc), scroll_slot: Some((false, col_ix)) });
+                        col_ix += 1;
                     }
                 }
             }
@@ -6130,17 +6468,35 @@ impl Workspace {
         let network = self.places.read(cx).network.clone();
         if shown("network") {
             col = col.child(self.sidebar_fold(header(t!("Ağ")), t!("Ağ"), "network", folded("network"), rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-network".into()),
+                    action: SidebarNavAction::Section("network"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         if shown("network") && !folded("network") {
             // Windows' Network folder first: the computers on the network, each opening to its shares (issue 468: "I don't see
             // Network like in Explorer. I see only network mapped drives")
             let net = Location::Shell { parsing: rf_win::shellfolder::NETWORK.to_string(), name: t!("Ağ").to_string() };
             let active = cur == net;
-            col = col.child(self.sidebar_item("sb-net-all".into(), L::Network, p.text_secondary, t!("Ağ").to_string(), net, active, false, None, p, cx, &["network-workgroup", "network-server", "folder-remote"]));
+            let id: ElementId = "sb-net-all".into();
+            col = col.child(self.sidebar_item(id.clone(), L::Network, p.text_secondary, t!("Ağ").to_string(), net.clone(), active, false, None, p, cx, &["network-workgroup", "network-server", "folder-remote"]));
+            nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(net), scroll_slot: Some((false, col_ix)) });
+            col_ix += 1;
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = Location::Path(target);
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+                let id: ElementId = ("sb-net", i).into();
+                col = col.child(self.sidebar_item(id.clone(), L::Network, p.text_secondary, name, loc.clone(), active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
+            }
+            for (id, loc) in net_drive_nav {
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             }
             col = col.children(net_drive_rows);
         }
@@ -6150,17 +6506,26 @@ impl Workspace {
         let tag_defs = if shown("tags") && places_loaded { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
         if !tag_defs.is_empty() {
             col = col.child(self.sidebar_fold(header(t!("Etiketler")), t!("Etiketler"), "tags", folded("tags"), rail, p, cx));
+            if !rail {
+                nav_rows.push(SidebarNavRow {
+                    id: ElementId::Name("sb-fold-tags".into()),
+                    action: SidebarNavAction::Section("tags"),
+                    scroll_slot: Some((false, col_ix)),
+                });
+            }
+            col_ix += 1;
         }
         let tag_defs = if folded("tags") { Vec::new() } else { tag_defs };
         for d in tag_defs {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
+            let id: ElementId = ("sb-tag", d.id as usize).into();
             col = col.child(self.sidebar_item(
-                ("sb-tag", d.id as usize).into(),
+                id.clone(),
                 L::Tag,
                 crate::tags::color(d.color),
                 crate::i18n::td(&d.name),
-                loc,
+                loc.clone(),
                 active,
                 false,
                 None,
@@ -6168,16 +6533,21 @@ impl Workspace {
                 cx,
                 &[],
             ));
+            nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: Some((false, col_ix)) });
+            col_ix += 1;
         }
         col = col.child(div().h_2().when(explorer_look, |d| d.flex_shrink_0()));
+        col_ix += 1;
         // HyperDownload and the Recycle Bin: at the bottom, above Settings, where they stay while the list scrolls; or in the list,
         // under the tags, as before (Settings › Appearance › Sidebar sections)
         let in_list = cx.global::<crate::settings::Settings>().sidebar_bin_in_list;
         let mut bottom: Vec<AnyElement> = Vec::new();
+        let mut bottom_nav: Vec<(ElementId, Location)> = Vec::new();
         // HyperDownload's page, when the add-on is installed (above the Recycle Bin)
         if self.hd_installed && !hd_top {
+            let id: ElementId = "sb-downloads".into();
             let row = self.sidebar_item(
-                "sb-downloads".into(),
+                id.clone(),
                 L::ArrowDownToLine,
                 // in the accent like the other places' icons (HyperDownload issue 1), not the add-on's own ember
                 p.accent,
@@ -6192,29 +6562,35 @@ impl Workspace {
             );
             if in_list {
                 col = col.child(row);
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(Location::Downloads), scroll_slot: Some((false, col_ix)) });
+                col_ix += 1;
             } else {
                 bottom.push(row.into_any_element());
+                bottom_nav.push((id, Location::Downloads));
             }
         }
         // (it can be left out, Settings › Appearance › Sidebar sections: discussion 720)
         if shown("recycle") {
+            let id: ElementId = "sb-recycle".into();
             let row = self.sidebar_item(
-            "sb-recycle".into(),
-            L::Trash,
-            p.text_secondary,
-            t!("Geri Dönüşüm Kutusu").into(),
-            Location::RecycleBin,
-            cur == Location::RecycleBin,
-            false,
-            None,
-            p,
-            cx,
-            &["user-trash"],
+                id.clone(),
+                L::Trash,
+                p.text_secondary,
+                t!("Geri Dönüşüm Kutusu").into(),
+                Location::RecycleBin,
+                cur == Location::RecycleBin,
+                false,
+                None,
+                p,
+                cx,
+                &["user-trash"],
             );
             if in_list {
                 col = col.child(row);
+                nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(Location::RecycleBin), scroll_slot: Some((false, col_ix)) });
             } else {
                 bottom.push(row.into_any_element());
+                bottom_nav.push((id, Location::RecycleBin));
             }
         }
         let settings = self.sidebar_item(
@@ -6232,7 +6608,64 @@ impl Workspace {
         );
         // Files: Settings stays at the bottom of the sidebar, under a divider (unless it is a button of its own, in the address row)
         let settings_on_bar = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
+        for (id, loc) in bottom_nav {
+            nav_rows.push(SidebarNavRow { id, action: SidebarNavAction::Navigate(loc), scroll_slot: None });
+        }
+        if !settings_on_bar {
+            nav_rows.push(SidebarNavRow { id: "sb-settings".into(), action: SidebarNavAction::Navigate(Location::Settings), scroll_slot: None });
+        }
+        self.sidebar_nav_draw_id = None;
+        if !is_peek {
+            self.sidebar_nav_rows = nav_rows;
+            if self.sidebar_nav_pending_init || (nav_focused && self.sidebar_nav_index().is_none()) {
+                self.sidebar_nav_pending_init = false;
+                let chosen = self
+                    .sidebar_nav_rows
+                    .iter()
+                    .find(|r| match &r.action {
+                        SidebarNavAction::Navigate(loc) | SidebarNavAction::Library { loc, .. } => *loc == cur,
+                        SidebarNavAction::Section(_) => false,
+                    })
+                    .or_else(|| self.sidebar_nav_rows.first())
+                    .cloned();
+                if let Some(row) = chosen {
+                    let changed = self.sidebar_nav_active_id.as_ref() != Some(&row.id);
+                    self.sidebar_nav_active_id = Some(row.id);
+                    self.scroll_sidebar_slot(row.scroll_slot);
+                    if changed {
+                        window.refresh();
+                    }
+                }
+            }
+        }
         v_flex()
+            .id(if is_peek { "sidebar-peek-root" } else { "sidebar-nav-root" })
+            .when(!is_peek, |d| {
+                d.track_focus(&self.sidebar_nav_focus)
+                    .key_context(SIDEBAR_NAV_CTX)
+                    .on_action(cx.listener(|this, _: &LeaveSidebar, window, cx| {
+                        cx.stop_propagation();
+                        this.sidebar_nav_exit(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        let m = &ev.keystroke.modifiers;
+                        if m.control || m.alt || m.platform {
+                            return;
+                        }
+                        match ev.keystroke.key.as_str() {
+                            "up" => this.sidebar_nav_step(-1, cx),
+                            "down" => this.sidebar_nav_step(1, cx),
+                            "home" => this.sidebar_nav_jump(false, cx),
+                            "end" => this.sidebar_nav_jump(true, cx),
+                            "left" => this.sidebar_nav_fold(true, window, cx),
+                            "right" => this.sidebar_nav_fold(false, window, cx),
+                            "enter" | "space" => this.sidebar_nav_activate(window, cx),
+                            "escape" => this.sidebar_nav_exit(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+            })
             .w(px(if self.sidebar_rail { RAIL_W } else { self.sidebar_w }))
             .h_full()
             .when(explorer_look, |d| d.bg(p.sidebar_bg))
@@ -6355,9 +6788,12 @@ impl Workspace {
         }
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let group: SharedString = format!("sb-fold-{key}").into();
+        let id = ElementId::Name(group.clone());
+        let nav_cursor = self.sidebar_nav_draw_id.as_ref() == Some(&id);
         let hover_text = p.text_secondary;
         div()
-            .id(ElementId::Name(group.clone()))
+            .id(id)
+            .relative()
             .role(Role::Button)
             .aria_label(name)
             .aria_expanded(!folded)
@@ -6372,6 +6808,7 @@ impl Workspace {
                     .group_hover(group, move |s| s.text_color(hover_text))
                     .child(Icon::new(if folded { L::ChevronRight } else { L::ChevronDown }).size(px(12.)).flex_shrink_0().text_color(p.text_tertiary)),
             )
+            .when(nav_cursor, |d| d.bg(p.hover).rounded(theme::RADIUS_SM).child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.accent)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 // the folder tree folded while the keyboard is in it: the keyboard goes to the file list, a tree off the screen would
                 // keep it with nothing to show for it
@@ -7619,7 +8056,7 @@ impl Render for Workspace {
         self.sidebar_lens = glass_on && !self.sidebar_rail;
         self.sidebar_lens_claimed.set(false);
         self.ensure_side_tree(window, cx);
-        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx));
+        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, false, window, cx));
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
             glass_on,
@@ -7666,7 +8103,7 @@ impl Render for Workspace {
         let peek = (peek_wanted || self.rail_peek_closing).then(|| {
             self.sidebar_rail = false;
             self.set_tree_peek(true);
-            let full = self.render_sidebar(&p, cx);
+            let full = self.render_sidebar(&p, true, window, cx);
             self.set_tree_peek(false);
             self.sidebar_rail = true;
             let (full_w, opening, serial) = (self.sidebar_w, peek_wanted, self.rail_peek_serial);
@@ -7833,7 +8270,16 @@ impl Render for Workspace {
         }
         let tab_state = self.tabs[self.active].clone();
         let content: AnyElement = match &tab_state.right {
-            None => div().size_full().child(tab_state.left.clone()).into_any_element(),
+            None => {
+                self.pane_bounds[1].set(None);
+                let pb0 = self.pane_bounds[0].clone();
+                div()
+                    .size_full()
+                    .relative()
+                    .child(canvas(move |bounds, _, _| pb0.set(Some(bounds)), |_, _, _, _| ()).absolute().size_full())
+                    .child(tab_state.left.clone())
+                    .into_any_element()
+            }
             Some(right) => {
                 let side_by_side = cx.global::<crate::settings::Settings>().dual_pane_vertical;
                 // (a share the file holds that is no number, or out of range, is the middle)
@@ -7901,6 +8347,7 @@ impl Render for Workspace {
                                     )
                             }))
                     });
+                    let pb = self.pane_bounds[usize::from(is_right)].clone();
                     div()
                         // the first pane has its share, the second what is left
                         .map(|d| match (is_right, side_by_side) {
@@ -7913,6 +8360,7 @@ impl Render for Workspace {
                         .when(side_by_side, |d| d.h_full())
                         .when(!side_by_side, |d| d.w_full())
                         .relative()
+                        .child(canvas(move |bounds, _, _| pb.set(Some(bounds)), |_, _, _, _| ()).absolute().size_full())
                         .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                             // (in the Open / Save dialog: a pick of the user's own from now on, see PickSession::touched)
                             if let Some(s) = this.picker() {
@@ -8208,9 +8656,22 @@ impl Render for Workspace {
                 let v = !cx.global::<crate::settings::Settings>().show_toolbar;
                 crate::settings::update(cx, |s| s.show_toolbar = v);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 let v = !this.sidebar_open;
+                if !v && (this.sidebar_nav_focus.is_focused(window) || this.tree_focus(cx).is_some_and(|f| f.is_focused(window))) {
+                    this.sidebar_nav_active_id = None;
+                    this.focus_active(window, cx);
+                }
                 crate::settings::update(cx, |s| s.sidebar_open = v);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
+                this.toggle_sidebar_nav(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LeftDriveMenu, window, cx| {
+                this.open_drive_menu(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RightDriveMenu, window, cx| {
+                this.open_drive_menu(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDualPane, window, cx| this.toggle_dual_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleShelf, _, cx| this.toggle_shelf(cx)))

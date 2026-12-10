@@ -950,6 +950,15 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
 }
 
 impl MenuView {
+    /// Pre-highlights top-level row `ix` when opened from the keyboard (e.g. drive menu).
+    pub fn highlight_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.root.len() && self.root[ix].selectable() {
+            self.hl = Some((0, ix));
+            self.scroll_of(0).scroll_to_item(ix);
+            cx.notify();
+        }
+    }
+
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.root = Rc::new(items);

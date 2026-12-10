@@ -76,8 +76,12 @@ gpui_kit::actions!(
         ViewGrid,
         TogglePreview,
         ToggleSidebar,
+        FocusSidebar,
+        LeaveSidebar,
         ToggleDualPane,
         SwitchPane,
+        LeftDriveMenu,
+        RightDriveMenu,
         ToggleCommandPalette,
         SearchFolderHistory,
         SearchTabs,
@@ -141,6 +145,8 @@ pub const FOLDER_CTX: &str = "FolderView";
 /// saw Tab, and the keyboard stayed in the tree (issue 38: "TAB seems to be buggy, mine is not going anywhere"). A binding in a
 /// context nearer to the focus wins over the root's.
 pub const TREE_CTX: &str = "FolderTree";
+/// The sidebar's keyboard navigation context (`Ctrl+Shift+E`). Tab and Shift+Tab leave back to the file list.
+pub const SIDEBAR_NAV_CTX: &str = "SidebarNav";
 /// The question dialog's key context: Tab and Shift+Tab move between its buttons there (bound here for the same reason as the
 /// tree's Tab: the root's Tab binding would take the key first).
 pub const DIALOG_CTX: &str = "Dialog";
@@ -199,12 +205,21 @@ fn bind_user(cx: &mut App) {
 /// matched before the text box is asked, and the box has no binding of its own for a letter, so the shortcut took every F typed.
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the component library's context for every text box; a rule with `!` is false when it is anywhere on the focus path)
-    let outside_text = if types_text(keys) {
+    let outside_text = if types_text(keys) || is_text_editing_key(keys) {
         KeyBindingContextPredicate::parse("!Input && !TerminalPanel").ok().map(std::rc::Rc::new)
     } else {
         None
     };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
+}
+
+/// Whether a single-stroke shortcut uses an editing key (`backspace` or `delete`, optionally with `shift`) that text boxes need.
+pub(crate) fn is_text_editing_key(keys: &str) -> bool {
+    let mut strokes = keys.split_whitespace();
+    let (Some(stroke), None) = (strokes.next(), strokes.next()) else { return false };
+    let (mods, key) = stroke.rsplit_once('-').unwrap_or(("", stroke));
+    (key.eq_ignore_ascii_case("backspace") || key.eq_ignore_ascii_case("delete"))
+        && mods.split('-').all(|m| m.is_empty() || m.eq_ignore_ascii_case("shift"))
 }
 
 /// Whether pressing these keys types a character into a text box: a single key that is a letter, a digit, a sign or the space bar,
@@ -243,9 +258,21 @@ fn without_customized(bindings: impl IntoIterator<Item = KeyBinding>, custom: &s
     bindings.into_iter().filter(|b| !custom.contains(short_name(b.action().name()))).collect()
 }
 
+fn keep_delete_fallback(keybindings: &std::collections::BTreeMap<String, String>) -> bool {
+    let customized_non_cleared = keybindings
+        .iter()
+        .any(|(k, a)| short_name(a) == "DeleteItems" && !crate::keymap_editor::is_cleared(k));
+    let delete_key_taken = keybindings.keys().any(|k| k.eq_ignore_ascii_case("delete"));
+    customized_non_cleared && !delete_key_taken
+}
+
 fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     bind_defaults(cx, [KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
+    bind_defaults(cx, [
+        KeyBinding::new("tab", LeaveSidebar, Some(SIDEBAR_NAV_CTX)),
+        KeyBinding::new("shift-tab", LeaveSidebar, Some(SIDEBAR_NAV_CTX)),
+    ]);
     // Tab and Shift+Tab walk the window's panes: the address bar, the folder tree, the file list (issue 38: "TAB does not work
     // anywhere"), and in the Open / Save dialog the name box after the list, as in Windows' own dialog. In the list's own
     // context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.
@@ -366,7 +393,14 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-h", ToggleHidden, None),
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
         KeyBinding::new("ctrl-j", ToggleIntegratedTerminal, None),
+        KeyBinding::new("ctrl-shift-e", FocusSidebar, None),
+        KeyBinding::new("alt-f1", LeftDriveMenu, None),
+        KeyBinding::new("alt-f2", RightDriveMenu, None),
     ]);
+    // Keep the physical Delete key working in file lists even when DeleteItems is given another shortcut (e.g. F8 as in Total Commander).
+    if keep_delete_fallback(&cx.global::<crate::settings::Settings>().keybindings) {
+        cx.bind_keys([KeyBinding::new("delete", DeleteItems, f)]);
+    }
     bind_layout_shifted(cx);
 }
 
@@ -416,11 +450,19 @@ fn bind_layout_shifted(cx: &mut App) {
     if said != forms {
         log::info!(target: "rustyfiles::start", "shortcuts: Ctrl+Shift+1..6 and the terminal's keys arrive as [{forms}] on this keyboard layout");
     }
-    // Bind Ctrl+J on non-Latin keyboard layouts too (e.g. Russian/Ukrainian maps VK_J to "о").
+    // Bind Ctrl+J and Ctrl+Shift+E on non-Latin keyboard layouts too (e.g. Russian/Ukrainian maps VK_J to "о", VK_E to "у").
     if let Some(ch) = rf_win::keys::unshifted_char(0x4A) {
         if ch != "j" && ch.chars().all(|c| c.is_alphabetic()) {
             let keys = format!("ctrl-{ch}");
             if let Ok(b) = KeyBinding::load(&keys, Box::new(ToggleIntegratedTerminal), None, false, None, cx) {
+                bindings.push(b);
+            }
+        }
+    }
+    if let Some(ch) = rf_win::keys::unshifted_char(0x45) {
+        if ch != "e" && ch.chars().all(|c| c.is_alphabetic()) {
+            let keys = format!("ctrl-shift-{ch}");
+            if let Ok(b) = KeyBinding::load(&keys, Box::new(FocusSidebar), None, false, None, cx) {
                 bindings.push(b);
             }
         }
@@ -431,8 +473,9 @@ fn bind_layout_shifted(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
-    use super::{DuplicateItems, FOLDER_CTX, NewTab, ZoomIn, short_name, types_text, without_customized};
+    use super::{DuplicateItems, FOLDER_CTX, NewTab, ZoomIn, is_text_editing_key, keep_delete_fallback, short_name, types_text, without_customized};
     use gpui_kit::KeyBinding;
+    use std::collections::BTreeMap;
 
     #[test]
     fn a_custom_shortcut_takes_the_place_of_the_built_in_one() {
@@ -461,5 +504,29 @@ mod tests {
         for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "g g", ""] {
             assert!(!types_text(keys), "{keys}");
         }
+    }
+
+    #[test]
+    fn backspace_and_delete_are_treated_as_text_editing_keys() {
+        for keys in ["backspace", "delete", "shift-backspace", "shift-delete"] {
+            assert!(is_text_editing_key(keys), "{keys}");
+        }
+        for keys in ["ctrl-backspace", "alt-delete", "f8", "tab", "enter", ""] {
+            assert!(!is_text_editing_key(keys), "{keys}");
+        }
+    }
+
+    #[test]
+    fn delete_key_stays_active_when_delete_items_is_bound_to_f8() {
+        let mut map = BTreeMap::new();
+        assert!(!keep_delete_fallback(&map));
+        map.insert("f8".into(), "DeleteItems".into());
+        assert!(keep_delete_fallback(&map));
+        map.insert("delete".into(), "Refresh".into());
+        assert!(!keep_delete_fallback(&map));
+
+        let mut cleared = BTreeMap::new();
+        cleared.insert("none:DeleteItems".into(), "DeleteItems".into());
+        assert!(!keep_delete_fallback(&cleared));
     }
 }
