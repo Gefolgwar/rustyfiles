@@ -159,6 +159,14 @@ pub struct SessionPane {
     pub active: bool,
 }
 
+/// A pane whose integrated terminal was open when the session was saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionTerminal {
+    pub tab: usize,
+    pub right: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum StartupPref {
@@ -758,6 +766,14 @@ fn is_default_preview_height(h: &f32) -> bool {
     *h == rf_core::previewpane::BOTTOM_DEFAULT_H
 }
 
+fn default_terminal_height() -> f32 {
+    250.0
+}
+
+fn is_default_terminal_height(h: &f32) -> bool {
+    (*h - default_terminal_height()).abs() < 0.5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -882,6 +898,12 @@ pub struct Settings {
     /// The tabs of the last session that were split in two: the second pane of each (see [`SessionPane`]). A tab that is not named
     /// here had one pane.
     pub session_panes: Vec<SessionPane>,
+    /// The panes whose integrated terminal was open in the last session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_terminals: Vec<SessionTerminal>,
+    /// Saved height of the integrated bottom terminal drawer (logical px).
+    #[serde(default = "default_terminal_height", skip_serializing_if = "is_default_terminal_height")]
+    pub terminal_height: f32,
     /// The tabs of the last session that were pinned or named (see [`SessionTabMark`]).
     pub session_tab_marks: Vec<SessionTabMark>,
     /// Sessions saved by name (the tab strip's menu: "Save session…", "Open session").
@@ -1106,6 +1128,7 @@ pub struct Settings {
     pub text_percent: u16,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
+    pub show_fkey_bar: bool,
     /// Show the combined duration of selected video/audio files in the status bar. Off by default.
     pub statusbar_media_duration: bool,
 
@@ -1647,6 +1670,8 @@ impl Default for Settings {
             restore_session: true,
             session_tabs: Vec::new(),
             session_panes: Vec::new(),
+            session_terminals: Vec::new(),
+            terminal_height: default_terminal_height(),
             session_tab_marks: Vec::new(),
             session_active: 0,
             saved_sessions: Vec::new(),
@@ -1747,6 +1772,7 @@ impl Default for Settings {
             text_percent: 100,
             show_toolbar: true,
             show_statusbar: true,
+            show_fkey_bar: true,
             statusbar_media_duration: false,
             sync_layout: false,
             default_sort: rf_core::SortKey::Name,

@@ -80,6 +80,8 @@ gpui_kit::actions!(
         LeaveSidebar,
         ToggleDualPane,
         SwitchPane,
+        OpenDirInLeftPane,
+        OpenDirInRightPane,
         LeftDriveMenu,
         RightDriveMenu,
         ToggleCommandPalette,
@@ -250,7 +252,7 @@ fn bind_defaults(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding>) {
 }
 
 /// "rustyfiles::DuplicateItems" → "DuplicateItems" (settings.toml may hold either).
-fn short_name(action: &str) -> &str {
+pub(crate) fn short_name(action: &str) -> &str {
     action.rsplit("::").next().unwrap_or(action)
 }
 
@@ -350,6 +352,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
         KeyBinding::new("f6", SwitchPane, None),
+        KeyBinding::new("ctrl-left", OpenDirInLeftPane, f),
+        KeyBinding::new("ctrl-right", OpenDirInRightPane, f),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-alt-shift-r", RestartApp, None),
         KeyBinding::new("f1", ToggleCommandPalette, None),
@@ -387,7 +391,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusAddress, None),
         KeyBinding::new("alt-d", FocusAddress, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("ctrl-e", FocusSearch, None),
+        KeyBinding::new("ctrl-e", DuplicateTab, None),
         // the "Filter by" strip, which could only be opened with the mouse before
         KeyBinding::new("ctrl-shift-f", ToggleFilter, None),
         KeyBinding::new("ctrl-h", ToggleHidden, None),
@@ -450,7 +454,7 @@ fn bind_layout_shifted(cx: &mut App) {
     if said != forms {
         log::info!(target: "rustyfiles::start", "shortcuts: Ctrl+Shift+1..6 and the terminal's keys arrive as [{forms}] on this keyboard layout");
     }
-    // Bind Ctrl+J and Ctrl+Shift+E on non-Latin keyboard layouts too (e.g. Russian/Ukrainian maps VK_J to "о", VK_E to "у").
+    // Bind Ctrl+J, Ctrl+E, Ctrl+T and Ctrl+Shift+E on non-Latin keyboard layouts too (e.g. Russian/Ukrainian maps VK_J to "о", VK_E to "у", VK_T to "е").
     if let Some(ch) = rf_win::keys::unshifted_char(0x4A) {
         if ch != "j" && ch.chars().all(|c| c.is_alphabetic()) {
             let keys = format!("ctrl-{ch}");
@@ -461,8 +465,20 @@ fn bind_layout_shifted(cx: &mut App) {
     }
     if let Some(ch) = rf_win::keys::unshifted_char(0x45) {
         if ch != "e" && ch.chars().all(|c| c.is_alphabetic()) {
-            let keys = format!("ctrl-shift-{ch}");
-            if let Ok(b) = KeyBinding::load(&keys, Box::new(FocusSidebar), None, false, None, cx) {
+            let keys = format!("ctrl-{ch}");
+            if let Ok(b) = KeyBinding::load(&keys, Box::new(DuplicateTab), None, false, None, cx) {
+                bindings.push(b);
+            }
+            let shift_keys = format!("ctrl-shift-{ch}");
+            if let Ok(b) = KeyBinding::load(&shift_keys, Box::new(FocusSidebar), None, false, None, cx) {
+                bindings.push(b);
+            }
+        }
+    }
+    if let Some(ch) = rf_win::keys::unshifted_char(0x54) {
+        if ch != "t" && ch.chars().all(|c| c.is_alphabetic()) {
+            let keys = format!("ctrl-{ch}");
+            if let Ok(b) = KeyBinding::load(&keys, Box::new(NewTab), None, false, None, cx) {
                 bindings.push(b);
             }
         }

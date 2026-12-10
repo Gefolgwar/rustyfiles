@@ -3034,6 +3034,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     )));
     v.push((ag(AppearanceGroup::Window), card(p, L::PanelBottom, t!("Durum çubuğunu göster"), None, sw("statusbar", p, s.show_statusbar, |s, v| s.show_statusbar = v))));
+    v.push((ag(AppearanceGroup::Window), card(p, L::Keyboard, t!("Alt F tuş çubuğunu göster"), None, sw("fkey-bar", p, s.show_fkey_bar, |s, v| s.show_fkey_bar = v))));
     v.push((ag(AppearanceGroup::Window), card(
         p,
         L::Clock,

@@ -36,27 +36,38 @@ pub(crate) const MIN_HEIGHT: f32 = 120.0;
 const HEADER_HEIGHT: f32 = 30.0;
 
 pub(crate) enum TerminalEvent {
-    Hide,
     Closed,
     SyncDir,
 }
 
 #[derive(Default)]
-struct TerminalRegistry(Vec<(WindowId, WeakEntity<TerminalPanel>)>);
+struct TerminalRegistry(Vec<(WindowId, EntityId, WeakEntity<TerminalPanel>)>);
 impl Global for TerminalRegistry {}
 
 fn register_panel(window_id: WindowId, entity: WeakEntity<TerminalPanel>, cx: &mut App) {
+    let eid = entity.entity_id();
     let reg = &mut cx.default_global::<TerminalRegistry>().0;
-    reg.retain(|(id, w)| *id != window_id && w.upgrade().is_some());
-    reg.push((window_id, entity));
+    reg.retain(|(_, id, w)| *id != eid && w.upgrade().is_some());
+    reg.push((window_id, eid, entity));
 }
 
-fn panel_for_window(window_id: WindowId, cx: &App) -> Option<Entity<TerminalPanel>> {
-    cx.try_global::<TerminalRegistry>()?
-        .0
-        .iter()
-        .find(|(id, _)| *id == window_id)
-        .and_then(|(_, w)| w.upgrade())
+fn panel_for_window(window_id: WindowId, window: &Window, cx: &App) -> Option<Entity<TerminalPanel>> {
+    let list = &cx.try_global::<TerminalRegistry>()?.0;
+    let mut fallback = None;
+    for (wid, _, w) in list {
+        if *wid != window_id {
+            continue;
+        }
+        if let Some(p) = w.upgrade() {
+            if p.read(cx).focus.is_focused(window) {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
 }
 
 fn is_toggle_terminal_key(k: &Keystroke) -> bool {
@@ -97,7 +108,7 @@ pub fn init(cx: &mut App) {
             return;
         }
         let wid = window.window_handle().window_id();
-        if let Some(panel) = panel_for_window(wid, cx) {
+        if let Some(panel) = panel_for_window(wid, window, cx) {
             panel.update(cx, |p, cx| p.handle_control_key(&ev.keystroke, window, cx));
             cx.stop_propagation();
         }
@@ -982,7 +993,7 @@ struct RenderedCell {
 }
 
 fn header_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon_name: L,
     tip: &'static str,
     p: Palette,
@@ -1039,6 +1050,7 @@ impl Render for TerminalPanel {
         let title: SharedString = display_title(self.session.as_ref().and_then(|s| s.title.as_deref())).into();
         let cwd_label: SharedString = self.dir.to_string_lossy().into_owned().into();
 
+        let eid = cx.entity_id().as_u64();
         let header = h_flex()
             .h(px(HEADER_HEIGHT))
             .w_full()
@@ -1056,14 +1068,14 @@ impl Render for TerminalPanel {
                     .gap_0p5()
                     .items_center()
                     .child(header_button(
-                        "term-sync-dir",
+                        ("term-sync-dir", eid),
                         L::FolderOpen,
                         "Etkin klasöre git",
                         p,
                         cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::SyncDir)),
                     ))
                     .child(header_button(
-                        "term-restart",
+                        ("term-restart", eid),
                         L::RotateCw,
                         "Terminali yeniden başlat",
                         p,
@@ -1074,11 +1086,11 @@ impl Render for TerminalPanel {
                         }),
                     ))
                     .child(header_button(
-                        "term-hide",
+                        ("term-close", eid),
                         L::X,
-                        "Terminali gizle (Ctrl+J)",
+                        "Terminali kapat (Ctrl+J)",
                         p,
-                        cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Hide)),
+                        cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Closed)),
                     )),
             );
 
@@ -1366,7 +1378,7 @@ impl Render for TerminalPanel {
         };
 
         v_flex()
-            .id("terminal-panel")
+            .id(("terminal-panel", eid))
             .key_context("TerminalPanel")
             .track_focus(&self.focus)
             .size_full()
@@ -1374,7 +1386,7 @@ impl Render for TerminalPanel {
             .child(header)
             .child(
                 div()
-                    .id("terminal-viewport")
+                    .id(("terminal-viewport", eid))
                     .flex_1()
                     .min_h_0()
                     .w_full()

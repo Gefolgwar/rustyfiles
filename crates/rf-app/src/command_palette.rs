@@ -95,6 +95,8 @@ fn commands() -> Vec<Cmd> {
         cmd!("Boyuta göre sırala, en küçük önce", "", L::ArrowUpDown, SortSizeSmallestFirst),
         cmd!("Çift panel aç/kapat", "Ctrl+Shift+D", L::Columns2, ToggleDualPane),
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
+        cmd!("Sol panelde aç", "Ctrl+←", L::PanelLeft, OpenDirInLeftPane),
+        cmd!("Sağ panelde aç", "Ctrl+→", L::PanelRight, OpenDirInRightPane),
         cmd!("Sol panel sürücü menüsü", "Alt+F1", L::HardDrive, LeftDriveMenu),
         cmd!("Sağ panel sürücü menüsü", "Alt+F2", L::HardDrive, RightDriveMenu),
         cmd!("Bölmeyi yan yana böl", "", L::Columns2, SplitPaneSideBySide),
@@ -149,6 +151,31 @@ pub fn shortcut_entries() -> Vec<(&'static str, &'static str, String)> {
 #[allow(dead_code)]
 pub fn shortcut_list() -> Vec<(&'static str, &'static str)> {
     commands().into_iter().filter(|c| !c.keys.is_empty()).map(|c| (c.label, c.keys)).collect()
+}
+
+/// Short bar label and full tooltip for an action short name (used by the bottom F-key hint bar).
+pub(crate) fn fkey_label(action: &str) -> Option<(&'static str, &'static str)> {
+    let short_and_full = match action {
+        "ToggleCommandPalette" => (crate::i18n::t("Komutlar"), crate::i18n::t("Komut paleti")),
+        "RenameItem" => (crate::i18n::t("Adlandır"), crate::i18n::t("Yeniden adlandır")),
+        "EditFiles" => (crate::i18n::t("Düzenle"), crate::i18n::t("Metin düzenleyicide düzenle")),
+        "CopyToOtherPane" => (crate::i18n::t("Kopyala"), crate::i18n::t("Diğer panele kopyala")),
+        "MoveToOtherPane" => (crate::i18n::t("Taşı"), crate::i18n::t("Diğer panele taşı")),
+        "NewFolder" => (crate::i18n::t("Yeni klasör"), crate::i18n::t("Yeni klasör")),
+        "DeleteItems" => (crate::i18n::t("Sil"), crate::i18n::t("Geri dönüşüm kutusuna taşı")),
+        "DeletePermanently" => (crate::i18n::t("Sil"), crate::i18n::t("Kalıcı olarak sil")),
+        "Refresh" => (crate::i18n::t("Yenile"), crate::i18n::t("Yenile")),
+        "SwitchPane" => (crate::i18n::t("Panel"), crate::i18n::t("Panel değiştir")),
+        "ToggleFullscreen" => (crate::i18n::t("Tam ekran"), crate::i18n::t("Tam ekran")),
+        _ => {
+            let label = commands()
+                .into_iter()
+                .find(|c| crate::actions::short_name((c.action)().name()) == action)
+                .map(|c| c.label)?;
+            (label, label)
+        }
+    };
+    Some(short_and_full)
 }
 
 pub enum PaletteEvent {

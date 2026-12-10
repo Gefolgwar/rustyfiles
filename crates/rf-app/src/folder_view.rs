@@ -405,6 +405,8 @@ pub enum FolderEvent {
     ToOtherPane(rf_win::fileops::Transfer, Vec<PathBuf>),
     /// Dual pane: show a folder in the other pane.
     OpenInOtherPane(Location),
+    /// Total Commander `Ctrl+Right` / `Ctrl+Left`: open the focused folder (or this pane's folder) in the target pane.
+    TransferToPane { to_right: bool, loc: Location },
     OpenInNewWindow(Location),
     /// Space / Esc: open or close Quick Look for the focused item.
     QuickLook,
@@ -9595,6 +9597,40 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Move, cx)))
+            .on_action(cx.listener(|this, _: &OpenDirInLeftPane, _, cx| {
+                if this.renaming.is_some() {
+                    cx.propagate();
+                    return;
+                }
+                if !this.dual && this.view_mode == ViewMode::Grid {
+                    this.move_focus(-this.side_step(), cx);
+                    return;
+                }
+                let loc = this
+                    .cursor_entry()
+                    .filter(|&ei| this.entries[ei as usize].is_dir())
+                    .and_then(|ei| this.path_of(ei))
+                    .map(Location::Path)
+                    .unwrap_or_else(|| this.location().clone());
+                cx.emit(FolderEvent::TransferToPane { to_right: false, loc });
+            }))
+            .on_action(cx.listener(|this, _: &OpenDirInRightPane, _, cx| {
+                if this.renaming.is_some() {
+                    cx.propagate();
+                    return;
+                }
+                if !this.dual && this.view_mode == ViewMode::Grid {
+                    this.move_focus(this.side_step(), cx);
+                    return;
+                }
+                let loc = this
+                    .cursor_entry()
+                    .filter(|&ei| this.entries[ei as usize].is_dir())
+                    .and_then(|ei| this.path_of(ei))
+                    .map(Location::Path)
+                    .unwrap_or_else(|| this.location().clone());
+                cx.emit(FolderEvent::TransferToPane { to_right: true, loc });
+            }))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
                 if this.renaming.is_some() {
                     cx.propagate();
